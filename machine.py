@@ -21,10 +21,13 @@ class Machine:
         self.catching = False
         self.job_hook = self.do_job
         self.mw_log = []
+        self.mw_data = bytearray()
         self.dev = 8
         self.trace_bus = False
         self.buslog = []
         self.install_kernal_traps()
+        self.unknown_kernal = {}
+        self.c.dev_on = True
     # ---------------- bus -----------------
     def c64_pull(self):
         # returns (atn, clk, data) pulled-low flags from C64
@@ -99,10 +102,15 @@ class Machine:
         if c.cpu.pc >= 0xe000 and c.kernal_in():
             t = c.traps.get(c.cpu.pc)
             if t is None:
-                self.stopped = ('kernal', c.cpu.pc); return True
+                self.unknown_kernal[c.cpu.pc] = self.unknown_kernal.get(c.cpu.pc, 0) + 1
+                if self.unknown_kernal[c.cpu.pc] > 200 or c.cpu.s >= 0xfe:
+                    self.stopped = ('kernal', c.cpu.pc); return True
+                cp = c.cpu; cp.c = 0; cp.pc = ((cp.pull() | cp.pull() << 8) + 1) & 0xffff   # assume JSR'd routine
+                return False
             t(c); return False
         if self.c64_stop and self.c64_stop(self):
             self.stopped = ('stop', c.cpu.pc); return True
+        c.dev_step()
         c.cpu.step()
         return False
     def run(self, maxc=10**9, stop=None):
@@ -157,6 +165,7 @@ class Machine:
         if cmd[:3] == b'M-W':
             a = cmd[3] | cmd[4] << 8; n = cmd[5]
             for i in range(n): d.ram[(a + i) & 0x7ff] = cmd[6 + i]
+            self.mw_data += cmd[3:6 + n]
         elif cmd[:3] == b'M-E':
             a = cmd[3] | cmd[4] << 8
             d.cpu.pc = a; d.cpu.s = 0xfd; d.cpu.i = 1

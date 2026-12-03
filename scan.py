@@ -23,6 +23,7 @@ def collect(args, tmp):
     def add_zip(p):
         z = zipfile.ZipFile(p); paths = []
         for n in sorted(z.namelist()):
+            if '__MACOSX' in n or os.path.basename(n).startswith('._'): continue
             if n.lower().endswith('.d64'):
                 dst = os.path.join(tmp, '%d_%s' % (len(groups), os.path.basename(n)))
                 open(dst, 'wb').write(z.read(n)); paths.append(dst)
@@ -111,6 +112,8 @@ def scan_group(name, paths, args, log):
         rep['notes'].append('эмуляция бутера не завершилась за 40 млн тактов (PC=$%04X)' % r.result[1])
     elif r.result[0] == 'error':
         rep['notes'].append('эмуляция: ' + r.result[1])
+    if getattr(r, 'unknown_kernal', None):
+        rep['notes'].append('неэмулированные вызовы KERNAL: ' + ', '.join('$%04X' % a for a in sorted(r.unknown_kernal)[:6]))
     if r.loads:
         rep['notes'].append('KERNAL LOAD: ' + ', '.join((n.decode('latin-1') or '?') for n, a in r.loads[:6]))
     if not r.drive_used:

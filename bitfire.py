@@ -8,22 +8,44 @@ from cpu import disasm
 
 # ---------------------------------------------------------------- disk helpers
 def bitfire_dir(d):
-    """Return (side_id, [(load, len)]) if 18/18 looks like a Bitfire dir, else None."""
+    """Return (side_id, [(load, len)]) if 18/18 looks like a Bitfire dir, else None.
+    Two layouts: 4 parallel arrays (2024+ builds) or 4-byte records (2023 build)."""
     b = d.sec(18, 18)
     if not (0xf0 <= b[3] <= 0xfe): return None
-    ents = []
-    for s in (18, 17):
-        if s == 17 and len(ents) < 63: break
-        bb = d.sec(18, s)
-        for i in range(63):
-            e = (bb[4+i] | bb[0x43+i] << 8, bb[0x82+i] | bb[0xc1+i] << 8)
-            if e == (0, 0): continue
-            ents.append(((e[0] + 0x100) & 0xffff, e[1] + 1))
-    if not ents and any(b[4:]): return None
-    tot = sum(n for a, n in ents)
-    cap = (sum(SPT[:min(40, len(d.d)//256 and 40)]) - 19) * 256
-    if tot > cap + 256: return None
-    return b[3], ents
+    secs = [b]
+    b2 = d.sec(18, 17)
+    if b2[3] == 0 and 1 <= b2[0] <= 40 and b2[1] < 21: secs.append(b2)
+    owned = set()
+    try:
+        for e in d.dir():
+            try: owned |= set(d.file(e[1], e[2])[1])
+            except Exception: pass
+    except Exception: pass
+    nt = 40 if len(d.d) >= 196608 else 35
+    used = sum(1 for t in range(1, nt + 1) if t != 18 for s in range(SPT[t-1])
+               if (t, s) not in owned and any(d.sec(t, s)))
+    best = None
+    for layout in ('arrays', 'records'):
+        ents = []
+        for bb in secs:
+            for i in range(63):
+                if layout == 'arrays':
+                    e = (bb[4+i] | bb[0x43+i] << 8, bb[0x82+i] | bb[0xc1+i] << 8)
+                else:
+                    e = (bb[4+4*i] | bb[5+4*i] << 8, bb[6+4*i] | bb[7+4*i] << 8)
+                if e == (0, 0) and (layout == 'arrays' or i > 0): continue
+                ents.append(((e[0] + 0x100) & 0xffff, e[1] + 1))
+        if layout == 'records':     # trailing zero records end the list
+            pass
+        tot = sum(n for a, n in ents)
+        score = abs(tot - used * 256)
+        if tot <= (used + 2) * 256 and (best is None or score < best[0]):
+            best = (score, ents, layout)
+    if best is None:
+        if not any(b[4:]): return (b[3], [])
+        return None
+    if best[0] > 40 * 256: return None
+    return b[3], best[1]
 
 def first_prg(d):
     for e in d.dir():
@@ -90,10 +112,81 @@ def emulate_boot(d64_path, maxc=40_000_000, pcs=None):
         e2 = a + len(f) - 2
         cp.x = e2 & 255; cp.y = e2 >> 8; cp.c = 0
         st['loads'].append((nm, a)); rts(m)
-    for a in (0xff81, 0xff84, 0xff8a, 0xffd2, 0xffcc, 0xffe7, 0xffc3, 0xffc0, 0xff90, 0xffe1):
-        c.traps[a] = lambda m: (setattr(m.cpu, 'c', 0), rts(m))
-    c.traps[0xffbd] = SETNAM; c.traps[0xffba] = SETLFS; c.traps[0xffd5] = LOAD
-    c.traps[0xffe4] = lambda m: (setattr(m.cpu, 'a', 0), rts(m))
+    # ---- a small KERNAL: files, command channel, internal entry points
+    st.update(files={}, inp=None, out=None, outbuf=bytearray(), unknown={})
+    def dfind(nm):
+        for e in d.dir():
+            en = e[3]
+            if (e[0] & 7) in (1, 2, 3) and (en == nm or (nm.endswith(b'*') and en.startswith(nm[:-1])) or nm in (b'*', b'')):
+                try: return d.file(e[1], e[2])[0]
+                except Exception: return None
+        return None
+    def OPEN(m):
+        la = m.ram[0xb8]; sa = m.ram[0xb9]; dev = m.ram[0xba]
+        n = m.ram[0xb7]; p = m.ram[0xbb] | m.ram[0xbc] << 8
+        nm = bytes(m.ram[p:p+n])
+        if dev == 8 and (sa & 15) == 15:
+            if nm: M.drive_cmd(nm)
+            st['files'][la] = ['cmd', bytearray(), 0]
+        elif dev == 8:
+            f = dfind(nm.split(b',')[0])
+            st['files'][la] = ['file', f or b'', 0]
+        m.cpu.c = 0; rts(m)
+    def OPENI(m):                      # $F3D5: send OPEN for current file params
+        sa = m.ram[0xb9]; n = m.ram[0xb7]; p = m.ram[0xbb] | m.ram[0xbc] << 8
+        nm = bytes(m.ram[p:p+n])
+        if (sa & 15) == 15 and nm: M.drive_cmd(nm)
+        m.cpu.c = 0; rts(m)
+    def CHKIN(m):
+        st['inp'] = st['files'].get(m.cpu.x); m.cpu.c = 0; rts(m)
+    def CHKOUT(m):
+        st['out'] = st['files'].get(m.cpu.x); m.cpu.c = 0; rts(m)
+    def CHRIN(m):
+        f = st['inp']; cp = m.cpu
+        if f and f[0] == 'file' and f[2] < len(f[1]):
+            cp.a = f[1][f[2]]; f[2] += 1
+            m.ram[0x90] = 0x40 if f[2] >= len(f[1]) else 0
+        else:
+            cp.a = 0x0d; m.ram[0x90] = 0x40
+        cp.c = 0; rts(m)
+    def CHROUT(m):
+        f = st['out']
+        if f and f[0] == 'cmd': f[1].append(m.cpu.a)
+        m.cpu.c = 0; rts(m)
+    def flush_cmd():
+        f = st['out']
+        if f and f[0] == 'cmd' and f[1]:
+            M.drive_cmd(bytes(f[1])); f[1].clear()
+    def CLRCHN(m):
+        flush_cmd(); st['inp'] = st['out'] = None; rts(m)
+    def CLOSE(m):
+        flush_cmd(); st['files'].pop(m.cpu.a, None); m.cpu.c = 0; rts(m)
+    def READST(m):
+        m.cpu.a = m.ram[0x90]; m.cpu.z = int(m.cpu.a == 0); m.cpu.n = m.cpu.a >> 7; rts(m)
+    def ok(m):
+        m.cpu.c = 0; rts(m)
+    for a in (0xff81, 0xff84, 0xff8a, 0xff87, 0xff90, 0xffe1, 0xffe7, 0xfda3, 0xfd50, 0xfd15, 0xff5b, 0xe544,
+              0xe566, 0xfd02, 0xffde, 0xffdb, 0xff9c, 0xff99, 0xffea, 0xffed, 0xfff0, 0xff9f, 0xe5a0, 0xffd8):
+        c.traps[a] = ok
+    c.traps[0xffd2] = c.traps[0xf1ca] = CHROUT
+    c.traps[0xffcf] = c.traps[0xf157] = CHRIN
+    c.traps[0xffe4] = CHRIN
+    c.traps[0xffc6] = c.traps[0xf20e] = CHKIN
+    c.traps[0xffc9] = c.traps[0xf250] = CHKOUT
+    c.traps[0xffcc] = c.traps[0xf333] = CLRCHN
+    c.traps[0xffc3] = c.traps[0xf291] = CLOSE
+    c.traps[0xffc0] = c.traps[0xf34a] = OPEN
+    c.traps[0xf3d5] = OPENI
+    c.traps[0xffb7] = c.traps[0xfe07] = READST
+    c.traps[0xffbd] = c.traps[0xfdf9] = SETNAM; c.traps[0xffba] = c.traps[0xfe00] = SETLFS
+    c.traps[0xffd5] = c.traps[0xf49e] = LOAD
+    # internal serial entry points behave like their vectors
+    for v, i in ((0xffb1, 0xed0c), (0xff93, 0xedb9), (0xffa8, 0xeddd), (0xffae, 0xedfe)):
+        c.traps[i] = c.traps[v]
+    def TALK(m): m.cpu.c = 0; rts(m)
+    def ACPTR(m): m.cpu.a = 0; m.ram[0x90] = 0x40; m.cpu.c = 0; rts(m)
+    for a in (0xffb4, 0xed09, 0xff96, 0xedc7, 0xffab, 0xedef): c.traps[a] = TALK
+    for a in (0xffa5, 0xee13): c.traps[a] = ACPTR
     # tracking
     lastw = {}; firstw = {}
     ow = c.write
@@ -121,8 +214,9 @@ def emulate_boot(d64_path, maxc=40_000_000, pcs=None):
     except Exception as ex:
         res = ('error', str(ex))
     r.result = res
-    r.M = M; r.snaps = snaps; r.loads = st['loads']; r.lastw = lastw; r.firstw = firstw
+    r.M = M; r.snaps = snaps; r.loads = st['loads']; r.lastw = lastw; r.firstw = firstw; r.firstw = firstw
     r.drive_cmds = list(M.mw_log)
+    r.unknown_kernal = dict(M.unknown_kernal)
     # drive code fingerprint: all M-W payloads of the main drive
     mw = bytearray()
     up = M.d.ram
@@ -133,9 +227,10 @@ def emulate_boot(d64_path, maxc=40_000_000, pcs=None):
     return r
 
 def drive_fingerprint(r):
-    """Hash of the drive memory that the host uploaded (M-W + bit-banged)."""
-    dram = bytes(r.M.d.ram)
-    return hashlib.sha1(dram[0x0000:0x0800]).hexdigest()[:12]
+    """Hash of the drive code the host sent with M-W (independent of later drive state)."""
+    data = bytes(r.M.mw_data)
+    if not data: data = bytes(r.M.d.ram[0:0x800])
+    return hashlib.sha1(data).hexdigest()[:12]
 
 # ---------------------------------------------------------------- bitfire recognition
 def find(pat, mem, lo=0, hi=0x10000):
@@ -147,34 +242,45 @@ def one(lst, what):
     return lst[0]
 
 def find_profile(mem):
-    """Locate the Bitfire resident API by byte patterns in $0200-$03FF of `mem`."""
+    """Locate the Bitfire resident API by byte patterns in $0200-$03FF of `mem`.
+    Handles several Bitfire builds (2023 Next Level, 2024 1337, 2026 Next Round)."""
     L, H = 0x200, 0x400
     p = {}
-    raw = one(find([0xa9, 0xef, 0x20, None, None, 0x20, None, None, 0x10, 0xfb], mem, L, H), 'load_next_raw')
+    raws = find([0xa9, 0xef, 0x20, None, None, 0x20, None, None, None, 0xfb], mem, L, H)
+    raws = [x for x in raws if mem[x+8] in (0x10, 0x90)]
+    raw = one(raws, 'load_next_raw')
     p['raw'] = raw; p['send'] = mem[raw+3] | mem[raw+4] << 8
     p['poll'] = mem[raw+6] | mem[raw+7] << 8; p['raw_loop'] = raw + 5
-    p['comp'] = one(find([0xa9, 0xef, 0x20, p['send'] & 255, p['send'] >> 8, 0xa9, 0x91, 0xa2, 0x08], mem, L, H), 'load_next_comp')
+    p['done_flag'] = 'N' if mem[raw+8] == 0x10 else 'C'
+    p['comp'] = one(find([0xa9, 0xef, 0x20, p['send'] & 255, p['send'] >> 8, 0xa9, None, 0xa2, 0x08], mem, L, H), 'load_next_comp')
     p['decomp'] = one(find([0xa9, 0x96, 0xa2, 0x60, 0xd0], mem, L, H), 'decomp')
     q = p['poll']
-    pp = find([0xad, 0x00, 0xdd, 0x29, 0xc0, 0xd0, None, 0xa0, 0x05, 0xa2, None, 0x20, None, None,
-               0xa6, None, 0xa5, None, None, None, 0x30, 0x04, 0x86, None, 0x85, None], mem, q, q + 26)
-    if not pp: raise ValueError('опрос дисковода не похож на Bitfire')
-    p['src'] = mem[q+23]
-    if mem[q+25] != p['src'] + 1: raise ValueError('указатель распаковщика не подряд')
-    recv = mem[q+12] | mem[q+13] << 8
+    if mem[q:q+3] != bytes([0xad, 0x00, 0xdd]): raise ValueError('опрос дисковода не похож на Bitfire')
+    ld = find([0xa2, None, 0x20, None, None], mem, q + 5, q + 14)
+    if not ld: raise ValueError('опрос: приём заголовка не найден')
+    x = ld[0]
+    p['hdr'] = mem[x+1]
+    recv = mem[x+3] | mem[x+4] << 8
+    st = find([0x30, 0x04, 0x86, None, 0x85, None], mem, x + 5, x + 20)
+    if not st: raise ValueError('опрос: установка указателя распаковщика не найдена')
+    p['src'] = mem[st[0]+3]
+    if mem[st[0]+5] != p['src'] + 1: raise ValueError('указатель распаковщика не подряд')
+    if p['hdr'] > 0xfb: raise ValueError('заголовок блока в неожиданном месте')
     if not (mem[recv] == 0x8e and mem[recv+3] == 0x8d and mem[recv+4] == mem[recv+1] + 1):
         raise ValueError('процедура приёма блока не распознана')
     p['store'] = (mem[recv+1] | mem[recv+2] << 8) - 1
     if mem[p['store']] != 0x99: raise ValueError('запись принятого байта не распознана')
-    p['bvc'] = one(find([0x2c, 0x00, 0xdd, 0x50, 0xf6], mem, L, H), 'проверка $DD00 в распаковщике') + 4
-    ends = [x for x in find([0xa2, 0x60, 0xd0], mem, q, H) if x > recv]
+    bv = find([0x2c, 0x00, 0xdd, 0x50, None], mem, L, H)
+    p['bvc'] = bv[0] + 4 if len(bv) == 1 else None
+    ends = [e + 4 for e in find([0x6d, 0x00, 0xdd, 0x60], mem, recv, H)]
+    ends += [e + 4 for e in find([0xa2, 0x60, 0xd0], mem, recv + 1, H)]
     if not ends: raise ValueError('конец процедуры приёма не найден')
-    p['free'] = (q + 3, ends[0] + 4)
+    p['free'] = (q + 3, min(ends))
+    if not (L <= p['store'] < p['free'][1]): raise ValueError('странная раскладка резидента')
     snd = p['send']; e = snd
     while e < raw and mem[e] != 0x60: e += 1
     p['free2'] = (snd + 3, e + 1)
-    if p['free2'][1] - p['free2'][0] < 12: raise ValueError('мало места в процедуре отправки')
-    if not (L <= p['store'] < p['free'][1]): raise ValueError('странная раскладка резидента')
+    if p['free2'][1] - p['free2'][0] < 16: raise ValueError('мало места в процедуре отправки')
     return p
 
 def analyse_bitfire(r):
@@ -185,25 +291,27 @@ def analyse_bitfire(r):
         out['prof'] = find_profile(mem)
     except ValueError as ex:
         raise ValueError('резидент Bitfire неизвестной сборки (' + ex.args[0] + ')', out)
-    w = lambda a: r.lastw.get(a, -1) >= 0
-    cl = [x for x in find([0xa2, 0x00, 0xbd, None, None, 0x9d, 0x00, 0x02, 0xbd, None, None, 0x9d, None, 0x02], mem, 0x400) if w(x)]
+    cands = [(v[3], v) for pg, v in r.snaps.items() if 0x0400 <= v[0] < 0xd000]
+    if not cands: raise ValueError('не найдена точка входа бутера', out)
+    ecyc, (epc, smem, ssp, _) = min(cands)
+    w = lambda a: r.firstw.get(a, 1 << 62) < ecyc        # written by the decruncher before entry
+    cl = [x for x in find([0xa2, 0x00, 0xbd, None, None, 0x9d, 0x00, 0x02, 0xbd, None, None, 0x9d, None, 0x02], smem, 0x400, 0xd000) if w(x)]
     cl = one(cl, 'цикл копирования резидента')
-    s1 = mem[cl+3] | mem[cl+4] << 8; s2 = mem[cl+9] | mem[cl+10] << 8; d2 = 0x200 | mem[cl+12]
+    s1 = smem[cl+3] | smem[cl+4] << 8; s2 = smem[cl+9] | smem[cl+10] << 8; d2 = 0x200 | smem[cl+12]
     if s1 - 0x200 != s2 - d2: raise ValueError('неожиданная раскладка копии резидента', out)
     out['res_off'] = s1 - 0x200; out['copyloop'] = cl
-    W = lambda pat, what: one([x for x in find(pat, mem, 0x400, 0xd000) if w(x)], what)
+    W = lambda pat, what: one([x for x in find(pat, smem, 0x400, 0xd000) if w(x)], what)
     try:
         out['p_detect'] = W([0xa2, 0x08, 0x86, 0xba, 0x20, None, None, 0x30], 'поиск дисководов')
-        out['p_after_detect'] = W([0x78, 0xa9, 0xc3, 0x8d, 0x00, 0xdd, 0xa9, 0x3f, 0x8d, 0x02, 0xdd, 0x2c, 0x00, 0xdd, 0x30, 0xfb], 'заливка кода')
-        out['p_wait'] = out['p_after_detect'] + 11
+        out['p_after_detect'] = W([0x78, 0xa9, 0xc3, 0x8d, 0x00, 0xdd, 0xa9, 0x3f, 0x8d, 0x02, 0xdd], 'заливка кода')
+        pw = find([0x2c, 0x00, 0xdd, 0x30, 0xfb], smem, out['p_after_detect'] + 11, out['p_after_detect'] + 18)
+        if not pw: raise ValueError('ожидание дисковода перед заливкой')
+        out['p_wait'] = pw[0]
         out['p_end'] = W([0xa9, 0x3f, 0x8d, 0x02, 0xdd, 0xad, 0x00, 0xdd, 0x10, 0xfb, 0x60], 'ожидание дисковода')
-        p3 = [x for x in find([0xc9, 0x20, 0xb0, None], mem, 0x400, 0xd000) if w(x) and x + 4 + mem[x+3] == out['p_end']]
+        p3 = [x for x in find([0xc9, 0x20, 0xb0, None], smem, 0x400, 0xd000) if w(x) and x + 4 + smem[x+3] == out['p_end']]
         out['p_ntsc'] = one(p3, 'проверка PAL/NTSC')
     except ValueError as ex:
         raise ValueError('инсталлятор другой сборки (' + ex.args[0] + ')', out)
-    cands = [(v[3], v) for pg, v in r.snaps.items() if 0x0400 <= v[0] < 0xd000]
-    if not cands: raise ValueError('не найдена точка входа бутера', out)
-    cyc, (epc, smem, ssp, _) = min(cands)
     pages = [pg for pg in range(0x04, 0xd0) if any(smem[pg*256:pg*256+256])]
     for x in (cl, out['p_detect'], out['p_end'], epc):
         if (x >> 8) not in pages: raise ValueError('код бутера вне образа', out)

@@ -23,6 +23,7 @@ class EF64(C64):
         self.cpu = CPU(self.read, self.write)
         self.traps = {}
         self.nmi_hook = None
+        self.dev_init(); self.dev_on = True
     def mode(self):
         c = self.efctl
         idx = (c & 2) | (((c >> 2) & 1) & (~c & 1))
@@ -61,6 +62,9 @@ class EF64(C64):
         return self.ram[a]
     def io_read(self, a):
         if 0xdf00 <= a < 0xe000: return self.dfram[a & 0xff]
+        if self.dev_on:
+            r = self.dev_read(a)
+            if r is not None: return r
         if self.io_read_hook:
             r = self.io_read_hook(a)
             if r is not None: return r
@@ -76,6 +80,7 @@ class EF64(C64):
             if a == 0xde00: self.bank = v & 0x3f
             elif a == 0xde02: self.efctl = v
             elif a >= 0xdf00: self.dfram[a & 0xff] = v
+            if self.dev_on: self.dev_write(a, v)
             self.io[a - 0xd000] = v
             return
         if self.mode() == 'ultimax' and not (a < 0x1000 or 0xd000 <= a < 0xe000):
@@ -94,5 +99,6 @@ class EF64(C64):
                     continue
             if stop and stop(self): return ('stop', c.pc)
             if self.nmi_hook: self.nmi_hook(self)
+            self.dev_step()
             c.step(); n += 1
         return ('maxsteps', c.pc)

@@ -1,8 +1,9 @@
 import sys
 sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
 from cpu import CPU, disasm
+from devices import Devices
 
-class C64:
+class C64(Devices):
     """RAM-only C64 with trapped KERNAL and logged I/O."""
     def __init__(self):
         self.ram = bytearray(65536)
@@ -13,6 +14,7 @@ class C64:
         self.traps = {}
         self.log_io = False
         self.io_read_hook = None
+        self.dev_init()
     def kernal_in(self): return (self.p01 & 2) != 0
     def io_in(self): return (self.p01 & 3) != 0 and (self.p01 & 4) != 0
     def read(self, a):
@@ -21,6 +23,9 @@ class C64:
         if 0xd000 <= a < 0xe000 and self.io_in():
             if self.io_read_hook:
                 r = self.io_read_hook(a)
+                if r is not None: return r
+            if self.dev_on:
+                r = self.dev_read(a)
                 if r is not None: return r
             if a == 0xd012: return ((self.cpu.cycles // 63) % 312) & 0xff
             if a == 0xd011: return (self.io[0x11] & 0x7f) | (0x80 if ((self.cpu.cycles//63) % 312) > 255 else 0)
@@ -31,6 +36,7 @@ class C64:
         if a == 1: self.p01 = v; return
         if 0xd000 <= a < 0xe000 and self.io_in():
             self.io[a - 0xd000] = v
+            if self.dev_on: self.dev_write(a, v)
             if self.log_io: self.iolog.append((self.cpu.pc, a, v))
             return
         self.ram[a] = v
@@ -51,5 +57,6 @@ class C64:
                 if r: return r
                 continue
             if stop and stop(self): return ('stop', c.pc)
+            self.dev_step()
             c.step(); n += 1
         return ('maxsteps', c.pc)

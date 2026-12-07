@@ -236,6 +236,7 @@ class CPU:
     def o_JMP(s,a,m): s.pc = a
     def o_JSR(s,a,m):
         r = (s.pc-1) & 0xffff; s.push(r >> 8); s.push(r); s.pc = a
-    def o_RTS(s,a,m): s.pc = ((s.pull() | s.pull() << 8) + 1) & 0xffff
-    def o_RTI(s,a,m): s.setp(s.pull()); s.pc = s.pull() | s.pull() << 8
+    # real 6502 does a dummy read of the byte after RTS/RTI (matters for 'JMP $DD0C' NMI-ack tricks)
+    def o_RTS(s,a,m): s.read(s.pc); s.pc = ((s.pull() | s.pull() << 8) + 1) & 0xffff
+    def o_RTI(s,a,m): s.read(s.pc); s.setp(s.pull()); s.pc = s.pull() | s.pull() << 8
     def o_BRK(s,a,m): s.pc = (s.pc+1) & 0xffff; s.irq(0xfffe, True)

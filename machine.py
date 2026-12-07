@@ -2,7 +2,7 @@ import sys
 sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
 from c64 import C64
 from drive import Drive
-from cpu import disasm
+from cpu import disasm, OPS
 
 C64HZ = 985248.0
 DRVHZ = 1000000.0
@@ -28,6 +28,8 @@ class Machine:
         self.install_kernal_traps()
         self.unknown_kernal = {}
         self.c.dev_on = True
+        self.precise = False
+        self.pullup = False
     # ---------------- bus -----------------
     def c64_pull(self):
         # returns (atn, clk, data) pulled-low flags from C64
@@ -37,7 +39,8 @@ class Machine:
         return pulled(3), pulled(4), pulled(5)
     def drive_pull(self):
         d = self.d
-        out = d.via1_pb & d.via1_ddrb
+        if self.pullup: out = (d.via1_pb | ~d.via1_ddrb) & 0xff   # VIA inputs float high -> 7406 pulls the line
+        else: out = d.via1_pb & d.via1_ddrb
         atn, _, _ = self.c64_pull()
         clk = bool(out & 0x08)
         data = bool(out & 0x02) or (bool(atn) != bool(out & 0x10))
@@ -69,6 +72,7 @@ class Machine:
         def w(a, v):
             a &= 0xffff
             if a in (0xdd00, 0xdd02) and self.c.io_in():
+                if self.precise: self.catch_up_drive()   # the drive sees the change only from now on
                 if a == 0xdd00: self.pra = v & 0xff
                 else: self.ddra = v & 0xff
                 if self.trace_bus: self.buslog.append(('C', self.t_c64(), self.pra, self.ddra))
@@ -77,21 +81,33 @@ class Machine:
     # --------------- timing ----------------
     def t_c64(self): return self.c.cpu.cycles / C64HZ
     def t_drive(self): return self.d.cpu.cycles / DRVHZ
-    def catch_up_drive(self):
+    def _next_access(self, cpu, rd):
+        # cycle (absolute) of the bus access of the next instruction = its last cycle
+        o = rd(cpu.pc)
+        return cpu.cycles + OPS.get(o, ('', '', 2))[2] - 1
+    def catch_up_drive(self, T=None):
         if self.catching or not self.drive_on: return
-        T = (self.c.cpu.cycles - 1) / C64HZ
+        if T is None: T = (self.c.cpu.cycles - 1) / C64HZ
         self.catching = True
         d = self.d
-        while d.cpu.cycles / DRVHZ < T:
-            self.dstep()
+        if self.precise:
+            while self._next_access(d.cpu, d.read_code) / DRVHZ <= T:
+                self.dstep()
+        else:
+            while d.cpu.cycles / DRVHZ < T:
+                self.dstep()
         self.catching = False
     def catch_up_c64(self):
         if self.catching: return
         T = (self.d.cpu.cycles - 1) / DRVHZ
         self.catching = True
         c = self.c
-        while c.cpu.cycles / C64HZ < T:
-            if self.cstep(): break
+        if self.precise:
+            while self._next_access(c.cpu, c.read) / C64HZ <= T:
+                if self.cstep(): break
+        else:
+            while c.cpu.cycles / C64HZ < T:
+                if self.cstep(): break
         self.catching = False
     def dstep(self):
         d = self.d

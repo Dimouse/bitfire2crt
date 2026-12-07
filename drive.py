@@ -41,6 +41,7 @@ def build_track(d64, t, id1, id2):
 class Drive:
     def __init__(self, d64file):
         self.ram = bytearray(2048)
+        self.rom = None
         self.cpu = CPU(self.read, self.write)
         self.setdisk(d64file)
         self.halftrack = 34   # track 18
@@ -53,6 +54,11 @@ class Drive:
         self.cur_byte = 0
         self.running = False
         self.t1_base = 0
+    def read_code(self, a):
+        a &= 0xffff
+        if a < 0x0800: return self.ram[a]
+        if a >= 0xc000 and self.rom: return self.rom[a - 0xc000]
+        return 0
     def setdisk(self, fn):
         self.d64 = D64(fn)
         bam = self.d64.sec(18, 0)
@@ -127,8 +133,7 @@ class Drive:
                 return self.ifr2 | (0x80 if self.ifr2 & 0x7f else 0)
             return 0
         if a >= 0xc000:
-            # no ROM: vectors -> stub
-            return 0x00
+            return self.rom[a - 0xc000] if self.rom else 0x00
         return 0
     def write(self, a, v):
         a &= 0xffff; v &= 0xff

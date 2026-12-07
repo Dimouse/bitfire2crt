@@ -386,6 +386,7 @@ def find_disk_logic(files_by_side, res, prof, log=print):
     nfiles = {sid: len(f) for sid, f in files_by_side}
     found = []      # (side_index_of_file, cmd)
     sites = set()
+    groups = {}     # sites found in the same file are present in memory together
     for si, (sid, files) in enumerate(files_by_side):
         for i, (la, data) in enumerate(files):
             m = C64(); m.p01 = 0x34; m.ram[0x200:0x400] = res
@@ -405,11 +406,13 @@ def find_disk_logic(files_by_side, res, prof, log=print):
                         c = mem[mm.start()+1]
                         if c >= 0xf0 and c != 0xff or (c < 0xef and c >= nfiles[sid]):
                             found.append((si, c))
-                for mm in re.finditer(rb'[\x2c\xad]\x00\xdd\x30\xfb', mem):
+                for mm in re.finditer(rb'[\x2c\xad]\x00\xdd[\x30\x70]\xfb', mem):
                     a = mm.start() + 4
-                    if 0x400 <= a < 0xd000: sites.add(a)
+                    if 0x400 <= a < 0xd000 and a not in sites:
+                        sites.add(a); groups.setdefault((si, i), []).append(a)
     plugs = sorted({c for si, c in found if c < 0xef})
-    out = {'plug': plugs[0] if plugs else None, 'plugs': plugs, 'sites': sorted(sites), 'trans': {}}
+    out = {'plug': plugs[0] if plugs else None, 'plugs': plugs, 'sites': sorted(sites), 'trans': {},
+           'groups': [sorted(g) for _, g in sorted(groups.items())]}
     for k in range(1, len(files_by_side)):
         sid = files_by_side[k][0]
         prev = [c for si, c in found if si == k - 1]

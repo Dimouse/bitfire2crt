@@ -110,7 +110,11 @@ class Devices:
             self.nmi_line = p2
         elif 0xd000 <= a < 0xd400:
             r = a & 0x3f
-            if r == 0x12: self.raster_cmp = (self.raster_cmp & 0x100) | v
-            elif r == 0x11: self.raster_cmp = (self.raster_cmp & 0xff) | ((v & 0x80) << 1)
+            if r in (0x11, 0x12):
+                self.dev_sync(); oc = self.raster_cmp
+                if r == 0x12: self.raster_cmp = (self.raster_cmp & 0x100) | v
+                else: self.raster_cmp = (self.raster_cmp & 0xff) | ((v & 0x80) << 1)
+                # VIC-II: changing the compare value to the current line triggers at once
+                if self.raster_cmp != oc and self.raster_cmp == (self.cpu.cycles // 63) % 312: self.irqflag |= 1
             elif r == 0x19: self.irqflag &= ~v & 0x0f
             elif r == 0x1a: self.vic_irq_en = v & 0x0f

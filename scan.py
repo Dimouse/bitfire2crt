@@ -220,6 +220,8 @@ def scan_group(name, paths, args, log):
         if crts and not fails:
             rep['verdict'] = '✅✅'; rep['why'] += '; CRT собран и проверен (%s)' % crts[0][1]; rep['crt'] = [c for c, _ in crts]
             if len(crts) > 1: rep['notes'].append('собрано CRT: %d' % len(crts))
+            if any(conv.DRIVE_WARN in m for _, m in crts):
+                rep['verdict'] = '🟡'; rep['notes'].append(conv.DRIVE_WARN)
         else:
             rep['verdict'] = '🟡'; rep['why'] += '; конвертация не прошла проверку: ' + '; '.join(fails)
     return rep

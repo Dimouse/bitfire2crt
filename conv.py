@@ -7,6 +7,10 @@ import re
 from ef64 import EF64
 from c64 import C64
 from bitfire import depack_range
+import re as _re
+# 1541 VIA accesses ($1800/$1C00/$1C01/$180C) inside demo files = code the demo uploads to the drive itself
+DRIVE_IO = _re.compile(rb'[\x8d\xad\x2c\x8e\x8c\xae\xac\x0d\x2d\x4d][\x00\x01\x0c][\x18\x1c]')
+DRIVE_WARN = '⚠ демо само загружает свою программу в дисковод (дисковод как сопроцессор/стриминг) — эта часть на картридже, скорее всего, зависнет'
 
 TAB = 0xA000        # 4 sides x $400 : $A000-$AFFF
 DFIMG = 0xB000
@@ -65,10 +69,16 @@ PLUGCHK
         cmp #$ff
         beq sdone            ; drive reset -> ignore
         and #$0f             ; $f0+n : disk side n, file numbering restarts
-sside:  sta side
+sside:  asl a                ; kept as the table page: $80 + side*8
+        asl a
+        asl a
+        ora #$80
+ssd:    sta side
         stx cur
         jmp APPLY            ; neutralise busy-waits for a drive that isn't there
 sdone:  rts
+APPLY:
+SITES1
 PLUGSIDE
 sfile:  cmp #$ef
         beq snext            ; $ef : next file
@@ -89,8 +99,11 @@ doload: txa
         pha
         lda #0
         sta pending
-        sta nmif
         ldy $01              ; Y = caller's $01 for the whole load
+        lda #<NMIT           ; NMI through KERNAL (only inside the ROM window) -> NMIT
+        sta $0318
+        lda #>NMIT
+        sta $0319
         jmp FETCH
 resend:
 """
@@ -98,10 +111,12 @@ resend:
 RES2_SRC = r"""
 * = RES2ORG
 ; NMI inside the ROM window ($01=$37): KERNAL does SEI/JMP ($0318) -> here
-NMIT:   sty $01
-        sec
-        ror nmif             ; bit7 set: tells RD to re-read the byte
-        jmp ($fffa)
+NMIT:   sty $01              ; demo's memory config back
+        stx $de02            ; cartridge off (X=4 in the window) before the demo's
+        tsx                  ; return from the NMI to rdx (the window is in page $DF):
+        lda #<rdx            ; the byte is read again anyway, and PLP there drops the
+        sta $0102,x          ; window's SEI at once - IRQs wait only for the NMI itself
+        jmp ($fffa)          ; handler runs: it may INC $01 to $36 = ROMH over $A000
 PEND:   pla
         tay
         pla
@@ -114,66 +129,66 @@ res2end:
 
 DF_SRC = r"""
 * = $df00
-; Read one ROM byte from (rdp). The ROM is only visible with $01=$37, so IRQs are
-; masked for ~20 cycles. To add no IRQ latency the window is opened only right after
-; a raster line change on a non-badline (raster IRQs come only at line start), and
-; only if no interrupt happened while waiting (sentinel where an IRQ would push P).
-RD:     php
-        tsx
-        lda #0
-        sta !$00fe,x
-gw:     lda $d012
-gl:     cmp $d012
-        beq gl
-        lda $d011
-        eor $d012
-        and #$07
-        beq gw
-        sei
-        lda !$00fe,x
-        bne rdx
-        lda #$37
-        sta $01
-rdp:    lda !$8000
-        sty $01
-        plp
-        bit nmif
-        bmi rdr
-        rts
+; Read one ROM byte from (rdp). The cartridge is mapped (16K mode, $01=$37) only for
+; the read itself, never while demo code can run.
+; Timing: IRQs are masked for ~30 cycles right at the start of a raster line, so a
+; raster IRQ (which comes at a line start) is never delayed - even when sprite DMA
+; steals cycles at the end of the line. Whether the next line is a badline is decided
+; one line ahead, so after the line change only a few cycles pass before the window.
+; Interrupts during the wait or inside the window are detected by a stack sentinel
+; ($37 where an interrupt would push P - a pushed P never equals $37, its B bit is 0);
+; then the byte is read again. An NMI inside the window comes through KERNAL to NMIT,
+; which switches the cartridge off and gives the demo its $01 back first.
+RD:     .byte $24            ; BIT zp: skips the PLP
 rdx:    plp
-        jmp RD
-rdr:    lsr nmif         ; clear bit7 (value stays non-zero)
-        bne RD
-FETCH:  lda #<NMIT
-        sta $0318
-        lda #>NMIT
-        sta $0319
-        lda #$07             ; EasyFlash 16K mode (ROM visible only while $01=$37)
+        php
+        tsx
+        dex
+        dex                  ; sentinel at $00FE+S (S-2)
+        stx qs1+1
+        stx qs2+1
+w1:     lda $d012
+c1:     cmp $d012
+        beq c1               ; start of line L
+        lda $d012
+        tax
+        sbc $d011            ; C=0 from the CMP above: (L-1-yscroll)&7
+        and #$07
+        cmp #$06
+        beq w1               ; line L+1 is a badline: decide again on the next line
+        lda #$37
+c2:                          ; the sentinel is re-armed on every pass, so only an
+qs1:     sta $0100            ; interrupt right at the start of line L+1 (a raster IRQ
+        cpx $d012            ; due there) is caught - frequent sample NMIs earlier in
+        beq c2               ; the wait no longer cause endless restarts
+qs2:     cmp $0100
+        bne rdx
+rok:    sei                  ; (an interrupt before this SEI is caught by the sentinel)
+        ldx #$04             ; X=4 for the whole window (NMIT relies on it)
+        sta $01              ; KERNAL in first, then the cartridge
+        lda #$07
         sta $de02
-        lda #1               ; file table lives in bank 1
+rdp:    lda !$8000
+        stx $de02            ; cartridge off, then the demo's $01 back
+        sty $01
+        plp                  ; (an NMI inside the window restarts at rdx via NMIT)
+        rts
+FETCH:  lda #1               ; file table lives in bank 1
         sta $de00
         lda cur
         sta rdp+1
         lda side
-        asl a
-        asl a
-        asl a
-        ora #$80
         sta rdp+2
         lda #<ent
         sta te+1
 fl:     jsr RD
 te:     sta !ent
         inc rdp+2
-        inc te+1
-        lda te+1
-        cmp #<(ent+7)
+        inc te+1             ; ent ends at $DFFF
         bne fl
         lda ent+5
-        sta SRC0
         sta dp+1
         lda ent+6
-        sta SRC1
         sta dp+2
         lda ent+1
         sta rdp+1
@@ -182,7 +197,7 @@ te:     sta !ent
         lda ent
         sta $de00
 cl:     jsr RD
-dp:     sta !$1000
+dp:     sta !$1000           ; (not through SRC0: demos use that zero page in IRQs)
         inc rdp+1
         bne s1
         inc rdp+2
@@ -200,35 +215,132 @@ s2:     inc ent+3            ; length stored negated
         bne cl
         inc ent+4
         bne cl
-        lda #$04             ; cartridge off
-        sta $de02
+        lda ent+5            ; the load address for the depacker only now: demos'
+        sta SRC0             ; IRQs use this zero page while a (long) load runs
+        lda ent+6
+        sta SRC1
         lda #V318
         sta $0318
         lda #V319
         sta $0319
-        inc cur
+v318e:  inc cur
         jmp PEND
-APPLY:
-SITES
+APPLY2:
+SITES2
         rts
-side:    .byte 0
+GATECODE
+cend:
+* = $dff6
+side:    .byte $80
 cur:     .byte 0
 pending: .byte 0
-nmif:    .byte 0
 ent:     .byte 0,0,0,0,0,0,0
 dfend:
 """
 
-def sources(prof, logic):
+HOOK = '        lda #$80\n        sta cur\n        jsr doload\n        jmp $0100\n'
+GATE_SRC = '''GATE:   bit $%04x            ; demo race fix: the part may start only when its
+        bmi gw               ; file is fully depacked; until then the trigger
+        jmp $%04x            ; position of the demo's timeline is held back
+gw:     dec $%04x
+        rts
+GB:     lda #<GC             ; next part's start: point its (packed) trigger call
+        sta $%04x            ; at GC
+        lda #>GC
+        sta $%04x
+        jmp $%04x
+'''
+GC_SRC = '''        rts                  ; APPLY2 (no replay hook on side 2+)
+GC:     bit $%04x            ; the next part may start once file 67 is depacked
+        %s gw
+        jmp $%04x
+'''
+V318 = '        lda #V318\n        sta $0318\n        lda #V319\n        sta $0319\n'
+# load gate: the part start (JSR/JMP target from the demo's timeline, usually in an IRQ) is let
+# through only when the loader has passed file `need` (cur > need) and the depacker has written
+# the file's last changed byte (marker). Otherwise RTS: the trigger fires again next time.
+LG_SRC = '''LG%d:    lda cur              ; load gate: part $%04x needs file %d of this side
+        cmp #%d
+        bcc %s
+        lda $%04x            ; last byte the depacker writes: $%02x when done
+%s        bne %s
+        jmp $%04x
+'''
+
+def depack_marker(res, la, data, prof):
+    """Last address in the packed area whose depacked value differs from the packed byte."""
+    m = C64(); m.p01 = 0x34; m.ram[0x200:0x400] = res
+    m.ram[la:la + len(data)] = data
+    m.ram[prof['src']] = la & 255; m.ram[prof['src'] + 1] = la >> 8
+    cp = m.cpu; cp.s = 0xf0; cp.push(0xff); cp.push(0xf7); cp.pc = prof['decomp']; cp.i = 1
+    if m.run(stop=lambda mm: mm.cpu.pc == 0xfff8, maxsteps=8_000_000)[0] != 'stop':
+        raise ValueError('load gate: файл не распаковывается')
+    d = [x for x in range(la, la + len(data)) if m.ram[x] != data[x - la]]
+    if not d: raise ValueError('load gate: нет байта-признака конца распаковки')
+    return d[-1], m.ram[d[-1]]
+
+def _lgates(logic, d2):
+    lgs = (logic or {}).get('load_gates') or []
+    if not lgs: return ''
+    rts_ok = re.search(r'APPLY2:\s*\n\s+rts\s*\n', d2) is not None
+    w = 'APPLY2' if rts_ok else 'lgw'
+    out = ''
+    for i, g in enumerate(lgs):
+        addr, val = g['_marker']
+        out += LG_SRC % (i, g['target'], g['need_file'], g['need_file'] + 1, w, addr, val,
+                         ('        cmp #$%02x\n' % val) if val else '', w, g['target'])
+    if not rts_ok: out += 'lgw:    rts\n'
+    return out
+
+def _d2src(DFS, logic):
+    """$DF00 for sides 2+ (installed by the replay end copier): no replay hook, gates instead."""
+    d2 = DFS.replace(HOOK, _gc(logic) if (logic.get('gate') or {}).get('chain') else '')
+    return d2.replace('gatepos:', _gate(logic) + _lgates(logic, d2) + 'gatepos:')
+
+def sources(prof, logic, k=0):
+    return [x.replace('GATECODE', 'gatepos:') if i == 0 else x for i, x in enumerate(_sources(prof, logic, k))]
+
+def _gate(logic):
+    g = (logic or {}).get('gate')
+    if not g: return ''
+    if not g.get('chain'):
+        return GATE_SRC.split('GB:')[0] % (g['flag'], g['target'], g['ptr'])
+    c = g['chain']
+    return GATE_SRC % (g['flag'], g['target'], g['ptr'], c['patch'], c['patch'] + 1, c['target'])
+
+def _gc(logic):
+    c = logic['gate']['chain']
+    return GC_SRC % (c['flag'], c['branch'], c['next'])
+
+def _sources(prof, logic, k=0):
+    """k = how many busy-wait sites are checked in the resident part (rest go to $DF00)."""
     plug = logic.get('plug') if logic else None
+    sites = list(logic.get('sites', [])) if logic else []
     rs = RES_SRC.replace('PLUGCHK', ('        cmp #$%02x\n        beq snxs' % plug) if plug is not None else '')
     rs = rs.replace('PLUGSIDE', ('snxs:   lda side             ; drive plugin = "wait for next disk"\n'
-                                 '        adc #0               ; C=1 here -> side+1\n        bne sside') if plug is not None else '')
-    sites = ''
-    for i, a in enumerate(logic.get('sites', []) if logic else []):
-        sites += ('        lda $%04x\n        cmp #$30\n        bne ns%d\n        lda $%04x\n        cmp #$fb\n'
-                  '        bne ns%d\n        lda #0\n        sta $%04x\nns%d:\n') % (a - 1, i, a, i, a, i)
-    df = DF_SRC.replace('SITES', sites)
+                                 '        adc #7               ; C=1 here -> side+1 (+8 pages)\n        bne ssd') if plug is not None else '')
+    groups = [list(g) for g in (logic.get('groups') or [[x] for x in sites])] if sites else []
+    def code(grps, tag):
+        # site = address of the branch offset byte ($FB) of BIT/LDA $DD00 ; BMI/BVS *-3.
+        # Sites from one file are in memory together: check the first, patch them all.
+        out = ''
+        for i, g in enumerate(grps):
+            out += '        cpx $%04x\n        bne %s%d\n' % (g[0], tag, i)
+            out += ''.join('        sta $%04x\n' % a for a in g)
+            out += '%s%d:\n' % (tag, i)
+        return out
+    if logic and logic.get('replay'):
+        # side change: load hidden file $80 to $0100 and run it (installs the stream replay
+        # if the streaming part is in memory; it also neutralises the busy-wait sites)
+        rs = rs.replace('SITES1', '        jmp APPLY2\n')
+        df = DF_SRC.replace('SITES2', HOOK)          # $0100 puts cur back to 0
+        return df, rs, RES2_SRC
+    if sites:
+        s1 = '        ldx #$fb\n        lda #0\n' + code(groups[:k], 'na') + '        jmp APPLY2\n'
+    else:
+        s1 = '        rts\n'
+    rs = rs.replace('SITES1', s1)
+    df = DF_SRC.replace('SITES2', code(groups[k:], 'nb'))
     return df, rs, RES2_SRC
 
 def build(out_fn, a, files_by_side, name, logic=None):
@@ -242,24 +354,82 @@ def build(out_fn, a, files_by_side, name, logic=None):
     put(a['p_wait'], J(a['copyloop']))
     put(a['p_end'] + 9, [0x00])
     put(a['p_ntsc'], J(a['p_end']))
-    DFS, RSS, R2S = sources(prof, logic)
-    zv = prof['hdr']
-    syms = {'TAB': TAB, 'SRC0': prof['src'], 'SRC1': prof['src'] + 1,
-            'RESORG': prof['free'][0], 'RES2ORG': prof['free2'][0],
-            }
-    allsyms = dict(syms)
-    allsyms['V318'] = img[a['res_off'] + 0x318]; allsyms['V319'] = img[a['res_off'] + 0x319]
-    for k in ('NMIT', 'FETCH', 'APPLY', 'SEND', 'POLL', 'PEND', 'side', 'cur', 'pending', 'nmif'):
-        allsyms[k] = 0xdfff
-    for _ in range(3):
-        df, dsyms = assemble(DFS, allsyms); allsyms.update(dsyms)
-        rs, rsy = assemble(RSS, allsyms); allsyms.update(rsy)
-        r2, r2y = assemble(R2S, allsyms); allsyms.update(r2y)
-    if dsyms['dfend'] > 0xe000:
-        raise ValueError('код для $DF00 не помещается (%d байт; ожиданий для патча: %d)' % (
-            dsyms['dfend'] - 0xdf00, len(logic.get('sites', [])) if logic else 0))
-    if rsy['resend'] > prof['free'][1]: raise ValueError('код не помещается в свободное место резидента')
-    if r2y['res2end'] > prof['free2'][1]: raise ValueError('трамплин NMI не помещается')
+    nsites = len(logic.get('groups') or logic.get('sites') or []) if logic and not logic.get('replay') else 0
+    res0 = bytes(a['snap'][a['res_off'] + 0x200:a['res_off'] + 0x400])     # original resident
+    for lg in (logic or {}).get('load_gates') or []:
+        if lg.get('need_file') is None: continue
+        la, data = files_by_side[lg['side']][1][lg['need_file']]
+        lg['_marker'] = lg.get('marker') or depack_marker(res0, la, data, prof)
+    ok = None
+    NB = RES2_SRC[RES2_SRC.index('NMIT:'):RES2_SRC.index('PEND:')]
+    PB = RES2_SRC[RES2_SRC.index('PEND:'):RES2_SRC.index('res2end:')]
+    for k, ndf in [(k, d) for k in range(0, nsites + 1) for d in ((0, 2, 1) if (logic or {}).get('replay') else (0, 1, 2))]:
+        DFS, RSS, R2S = sources(prof, logic, k)
+        if ndf:                  # no room in RES2: NMIT or PEND goes to the $DF00 page
+            BLK = NB if ndf == 1 else PB
+            if "cend:" not in DFS or BLK not in R2S: continue
+            R2S = R2S.replace(BLK, '')
+            if ndf == 2: DFS = DFS.replace('        jmp PEND\n', BLK, 1)   # falls into it: no JMP
+            else: DFS = DFS.replace('cend:', BLK + 'cend:', 1)
+        zv = prof['hdr']
+        syms = {'TAB': TAB, 'SRC0': prof['src'], 'SRC1': prof['src'] + 1,
+                'RESORG': prof['free'][0], 'RES2ORG': prof['free2'][0]}
+        allsyms = dict(syms)
+        allsyms['V318'] = img[a['res_off'] + 0x318]; allsyms['V319'] = img[a['res_off'] + 0x319]
+        for kk in ('NMIT', 'FETCH', 'APPLY', 'APPLY2', 'SEND', 'POLL', 'PEND', 'side', 'cur', 'pending', 'nmif', 'doload'):
+            allsyms[kk] = 0xdfff
+        for _ in range(3):
+            df, dsyms = assemble(DFS, allsyms); allsyms.update(dsyms)
+            rs, rsy = assemble(RSS, allsyms); allsyms.update(rsy)
+            r2, r2y = assemble(R2S, allsyms); allsyms.update(r2y)
+        fit2 = True
+        if (logic or {}).get('gate') or (logic or {}).get('load_gates'):   # the side-2 copy must fit too
+            d2 = _d2src(DFS, logic); s2 = dict(allsyms)
+            for _ in range(3):
+                _o2, y2 = assemble(d2, s2); s2.update(y2)
+            fit2 = y2['cend'] <= 0xdff6
+        if fit2 and dsyms['cend'] <= 0xdff6 and rsy['resend'] <= prof['free'][1] and r2y['res2end'] <= prof['free2'][1]:
+            ok = k; break
+    if ok is None:
+        raise ValueError('код загрузчика не помещается (ожиданий дисковода для патча: %d)' % nsites)
+    g = (logic or {}).get('gate')
+    lgs = (logic or {}).get('load_gates') or []
+    if g or lgs:                            # point the demo's part-start calls at the gates
+        # $DF00 for sides 2+: no replay hook, the gates in its place (same layout before)
+        d2 = _d2src(DFS, logic)
+        s2 = dict(allsyms)
+        for _ in range(3):
+            df2, y2 = assemble(d2, s2); s2.update(y2)
+        if y2['cend'] > 0xdff6: raise ValueError('gate: код для стороны 2 не помещается')
+        for k2 in ('FETCH', 'APPLY2', 'side', 'cur', 'pending', 'ent', 'rdx', 'RD', 'PEND', 'v318e'):
+            if y2[k2] != allsyms[k2]: raise ValueError('gate: сдвиг ' + k2)
+        for k2 in ['GATE', 'GB'] + ['LG%d' % i for i in range(len(lgs))]:
+            if k2 in y2: allsyms[k2] = y2[k2]
+        logic['_df2'] = bytes(df2.get(0xdf00 + i, 0) for i in range(256))
+        allsyms['DF2PAGE'] = 0xB1
+        for i, lg in enumerate(lgs):        # load gates: JSR/JMP <part> -> JSR/JMP LGi
+            sl = files_by_side[lg['side']][1]; la, data = sl[lg['file']]
+            p = data.find(lg['pattern'])
+            if p < 0 or data.find(lg['pattern'], p + 1) >= 0:
+                raise ValueError('load gate: образец %s не найден' % lg['pattern'].hex())
+            q = p + lg.get('off', 0); ga = allsyms['LG%d' % i]
+            if data[q] not in (0x20, 0x4c) or data[q + 1] | data[q + 2] << 8 != lg['target']:
+                raise ValueError('load gate: по смещению нет JSR/JMP $%04x' % lg['target'])
+            data = bytearray(data); data[q + 1] = ga & 255; data[q + 2] = ga >> 8
+            sl[lg['file']] = (la, bytes(data))
+    if g:
+        sl = files_by_side[g['side']][1]; la, data = sl[g['file']]
+        p = data.find(g['pattern'])
+        if p < 0 or data.find(g['pattern'], p + 1) >= 0: raise ValueError('gate: образец не найден')
+        ga = allsyms['GATE']; data = bytearray(data); data[p + 1] = ga & 255; data[p + 2] = ga >> 8
+        sl[g['file']] = (la, bytes(data))
+        if g.get('chain'):
+            c = g['chain']                      # next part start (side 2): its trigger -> GB
+            sl = files_by_side[g['side']][1]; la, data = sl[c['file']]
+            p = data.find(c['pattern'])
+            if p < 0 or data.find(c['pattern'], p + 1) >= 0: raise ValueError('gate: образец %s не найден' % c['pattern'].hex())
+            data = bytearray(data); data[p + 1] = allsyms['GB'] & 255; data[p + 2] = allsyms['GB'] >> 8
+            sl[c['file']] = (la, bytes(data))
     R = lambda x: x + a['res_off']
     put(R(prof['send']), J(rsy['SEND'])); put(R(prof['poll']), J(rsy['POLL']))
     if prof['bvc']: put(R(prof['bvc']), [0x00])
@@ -276,6 +446,7 @@ def build(out_fn, a, files_by_side, name, logic=None):
     romput(0, DFIMG, bytes(df.get(0xdf00 + i, 0) for i in range(256)))
     romput(0, STUBIMG, stub_bytes)
     romput(0, RESET, bytes(rst.get(0xff00 + i, 0xff) for i in range(256)))
+    if logic and logic.get('_df2'): romput(0, 0xB100, logic['_df2'])   # $DF00 for sides 2+
     pos = 2 * 16384; tables = bytearray(0x2000)
     if len(files_by_side) > 4: raise ValueError('больше 4 сторон')
     for si, (sid, files) in enumerate(files_by_side):
@@ -289,6 +460,29 @@ def build(out_fn, a, files_by_side, name, logic=None):
             for f, v in enumerate([bank, off & 255, off >> 8, neg & 255, neg >> 8, la & 255, la >> 8]):
                 tables[(si * 8 + f) * 256 + i] = v
             pos += n
+    if logic and logic.get('replay'):
+        import replay as RP
+        rp = logic['replay']; cfg = rp.get('cfg', RP.NRP)
+        stream, nfr = RP.stream_from_trace(rp['trace'], rp['frames'], cfg)
+        pos = (pos + 255) & ~255
+        rt_pos = pos; pos += 256
+        str_pos = pos; pos += len(stream)
+        if pos > len(rom): raise ValueError('запись потока не помещается в 1 МБ')
+        rom[str_pos:str_pos + len(stream)] = stream
+        bo = lambda p: (p // 16384, 0x8000 + p % 16384)
+        parts = RP.build_parts(cfg, allsyms, *bo(rt_pos), *bo(str_pos),
+                               list(logic.get('sites', [])) + cfg['extra_sites'])
+        rom[rt_pos:rt_pos + len(parts['rt'])] = parts['rt']
+        for j, (la, data) in enumerate(((0x100, parts['inst']), (parts['handler_src'], parts['handler']),
+                                        (parts['groups_src'], parts['groups']))):
+            n = len(data); bank, off = bo(pos)
+            rom[pos:pos + n] = data
+            neg = (0x10000 - n) & 0xffff
+            for si in range(len(files_by_side)):
+                for f, v in enumerate([bank, off & 255, off >> 8, neg & 255, neg >> 8, la & 255, la >> 8]):
+                    tables[(si * 8 + f) * 256 + RP.HID + j] = v
+            pos += n
+        logic['replay_info'] = {'frames': nfr, 'bytes': len(stream), 'rtorg': parts['rtorg']}
     romput(1, 0x8000, tables)
     nbanks = (pos + 16383) // 16384
     hdr = bytearray(64)
@@ -306,6 +500,7 @@ def build(out_fn, a, files_by_side, name, logic=None):
     return rom, pos
 
 def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=None):
+    drivecode = []
     """Boot the cart; then for every file in demo order: raw load must give exactly the
     disk data; packed files are also loaded+depacked on the fly and compared to the
     original resident. Random NMI/IRQ are injected inside the loader."""
@@ -327,14 +522,16 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
     if bad: return False, 'после старта с картриджа память отличается (%d байт, с $%04X)' % (len(bad), bad[0])
     hz = prof['hdr']
     H1 = bytes([0xc6, hz, 0xee, 0x40, 0x01, 0x40]); H2 = bytes([0xe6, hz + 2, 0xee, 0x41, 0x01, 0x40])
-    active = [False]; stats = {'nmi_win': 0, 'bad_irq': 0}
+    active = [False]; stats = {'nmi_win': 0, 'bad_irq': 0, 'cart_on': 0}
     lo_r, hi_r = prof['free']
     def hook(mm):
         cp = mm.cpu
         if not active[0]: return
+        if cp.pc in (0x120, 0x128) and mm.mode() != 'off': stats['cart_on'] += 1
         if mm.ram[0xfffa:0xfffc] != b'\x20\x01' or mm.ram[0xfffe:0x10000] != b'\x28\x01': return
         if mm.ram[0x120:0x126] != H1 or mm.ram[0x128:0x12e] != H2: return
         if not (0xdf00 <= cp.pc < 0xe000 or 0x200 <= cp.pc < 0x400): return
+        if nm[0] <= cp.pc < nm[0] + 11: return   # NMIs don't come back-to-back in reality
         if random.random() < prob:
             if mm.p01 == 0x37: stats['nmi_win'] += 1
             cp.irq(0xfffa)
@@ -342,7 +539,12 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
             if mm.p01 & 2: stats['bad_irq'] += 1
             cp.irq(0xfffe)
     m.nmi_hook = hook
+    nm = [-100]
     def call(pc, av=0, p01=0x35):
+        if nm[0] < 0:
+            pat = bytes([0x84, 0x01, 0x8e, 0x02, 0xde, 0xba, 0xa9])
+            for q in list(range(0xdf00, 0xdff9)) + list(range(0x200, 0x3f9)):
+                if bytes(m.read(q + i) for i in range(7)) == pat: nm[0] = q; break
         cp = m.cpu; cp.s = 0xf0; cp.push(0xff); cp.push(0xf7); cp.pc = pc; cp.a = av; cp.i = 0
         m.p01 = p01
         return m.run(stop=lambda mm: mm.cpu.pc == 0xfff8, maxsteps=60_000_000)
@@ -360,8 +562,11 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
         if si > 0:
             cmd = (logic or {}).get('trans', {}).get(si) or sid
             prep()
+            rpa = (logic or {}).get('replay') and __import__('replay').NRP['sig_addr']
+            if rpa: m.ram[rpa] ^= 0xff          # the stream replay must not install here
             call(prof['raw'] + 2, cmd)          # like the demo: JSR send + wait
-            for st in (logic or {}).get('sites', []):
+            if rpa: m.ram[rpa] ^= 0xff
+            for st in ([] if (logic or {}).get('replay') else (logic or {}).get('sites', [])):
                 if m.ram[st-1] == 0x30 and m.ram[st] == 0xfb:
                     return False, 'ожидание дисковода на $%04X не обезврежено' % st
         for i, (la, data) in enumerate(files):
@@ -392,5 +597,11 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
             d = cmp(x.ram)
             if d: return False, 'файл %d стороны $%02X (распаковка): %d байт отличается' % (i, sid, len(d))
             ncomp += 1
+            seg = bytes(x.ram[rg[0]:rg[1] + 1])
+            if len(DRIVE_IO.findall(seg)) >= 12: drivecode.append('$%02X/%d' % (sid, i))
     if stats['bad_irq']: return False, 'IRQ при включённом KERNAL'
-    return True, '%d загрузок, из них %d с распаковкой; NMI внутри окна ROM: %d' % (nraw, ncomp, stats['nmi_win'])
+    if stats['cart_on']: return False, 'обработчик прерывания демки запущен при включённом картридже (%d раз)' % stats['cart_on']
+    msg = '%d загрузок, из них %d с распаковкой; NMI внутри окна ROM: %d' % (nraw, ncomp, stats['nmi_win'])
+    if drivecode:
+        msg += '; ' + DRIVE_WARN + ' (файлы ' + ', '.join(drivecode[:6]) + ')'
+    return True, msg

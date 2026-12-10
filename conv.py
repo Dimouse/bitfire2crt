@@ -255,6 +255,104 @@ GC:     bit $%04x            ; the next part may start once file 67 is depacked
         %s gw
         jmp $%04x
 '''
+NMIV = ('        lda #<NMIT           ; NMI through KERNAL (only inside the ROM window) -> NMIT\n'
+        '        sta $0318\n        lda #>NMIT\n        sta $0319\n')
+
+def lowstack(DFS, RSS, R2S):
+    def r(t, a, b):
+        assert t.count(a) == 1, a; return t.replace(a, b)
+    RSS = r(RSS, 'doload: txa\n        pha\n        tya\n        pha\n',
+            'doload: stx SX               ; X/Y kept in $DF00, not on the stack\n        sty SY\n')
+    # one load at a time: while a load runs (e.g. in the main program with IRQs on), a POLL from
+    # the demo's IRQ must say "not done yet" - with "done" the IRQ takes the half-loaded file
+    # (depacks it / requests the next one) and the depacker runs into garbage
+    RSS = r(RSS, 'POLL:   lda pending\n        bne doload\n',
+            'POLL:   lda busy\n        bne PBUSY\n        lda pending\n        bne doload\n')
+    R2S = r(R2S, 'res2end:', 'PBUSY:  jmp PBDF\nPX:     .byte 0\nbusy:   .byte 0\nbusyS:  .byte 0\nres2end:')
+    # ... but a load can also be dropped: the demo's IRQ may throw away the interrupted main
+    # program (new stack, next part's code) in the middle of a load. A nested POLL comes from
+    # deeper in the stack than the load; one from as high or higher means the loading code is
+    # gone - then the file is loaded again from the start (cur is advanced only at the end)
+    DFS = r(DFS, 'cend:', 'PBDF:   stx PX\n        tsx\n        cpx busyS\n        ldx PX\n        bcs pbre             ; stack back at/above the load: it was dropped\n'
+            '        lda #0               ; N=0, C=0: still loading\n        clc\n        rts\n'
+            'pbre:   lda #0\n        sta busy\n        jmp doload\ncend:')
+    DFS = r(DFS, 'FETCH:  lda #1 ', 'FETCH:  php                  ; the caller\'s I flag for the end of each ROM window\n'
+            '        pla\n        and #4\n        beq cio\n        lda #$78             ; SEI\n'
+            '        .byte $2c\ncio:    lda #$58             ; CLI\n        sta ci\n'
+            '        dec busy\n        tsx\n        stx busyS\n        lda #1 ')
+    pe = 'PEND:   pla\n        tay\n        pla\n        tax\n'
+    if pe in DFS: DFS = r(DFS, pe, 'PEND:   inc busy\n        ldy SY\n        ldx SX\n')
+    else: R2S = r(R2S, pe, 'PEND:   inc busy\n        ldy SY\n        ldx SX\n')
+    DFS = r(DFS, 'RD:     .byte $24            ; BIT zp: skips the PLP\nrdx:    plp\n        php\n', 'RD:\nrdx:\n')
+    DFS = r(DFS, '        sty $01\n        plp                  ; (an NMI inside the window restarts at rdx via NMIT)\n',
+            '        sty $01\nci:     cli                  ; (SEI if the caller had I=1)\n')
+    DFS = r(DFS, 'cend:', 'SX:     .byte 0\nSY:     .byte 0\ncend:')
+    return DFS, RSS, R2S
+
+def nmi318(DFS, NB, lo):
+    """Censor Designs' build with NMIs (Viva Las Vegas: CIA2 timer NMI once a frame, a raster
+    split) - an NMI inside the ROM window ($01=$37) comes through KERNAL: SEI / JMP ($0318), and
+    $0318/$0319 are the depacker's code ($20 $E2: JSR $03E2) -> $E220 in KERNAL -> crash.
+    Only for the window (SEI, KERNAL in) $0319 = $DF: the vector is $DF00+lo, NMIT sits there
+    (lo = the byte at $0318). NMIT returns to RD, whose first byte is the caller's CLI/SEI
+    (lowstack has no PLP) - a no-op on a normal call. The sentinel moves from S-2 (pushed P) to
+    S (pushed PCH = $DF, never $37) to keep RD's start short enough for NMIT at $DF00+lo."""
+    def r(t, a, b):
+        assert t.count(a) == 1, a; return t.replace(a, b)
+    DFS = r(DFS, 'RD:\nrdx:\n        tsx\n        dex\n        dex                  ; sentinel at $00FE+S (S-2)\n',
+            'RD:\nrdx:\nci2:    cli                  ; (SEI if the caller had I=1; an NMI in the window returns here)\n'
+            '        tsx                  ; sentinel at $0100+S: an interrupt pushes PCH ($DF) there\n')
+    DFS = r(DFS, '        beq w1               ; line L+1 is a badline: decide again on the next line\n        lda #$37\n',
+            '        beq w1               ; line L+1 is a badline: decide again on the next line\n'
+            'nmib:   bne rk               ; (always)\n* = $df%02x\n' % lo + NB + 'rk:     lda #$37\n')
+    DFS = r(DFS, 'rok:    sei                  ; (an interrupt before this SEI is caught by the sentinel)\n',
+            'rok:    sei                  ; (an interrupt before this SEI is caught by the sentinel)\n'
+            '        ldx #$df             ; NMI with KERNAL in: JMP ($0318) -> $DF%02X = NMIT\n'
+            '        stx $0319\n' % lo)
+    DFS = r(DFS, '        sty $01\nci:     cli', '        sty $01\n        ldx #V319            ; the depacker\'s code byte back\n'
+            '        stx $0319\nci:     cli')
+    DFS = r(DFS, '        pla\n        and #4\n        beq cio\n        lda #$78             ; SEI\n'
+            '        .byte $2c\ncio:    lda #$58             ; CLI\n        sta ci\n',
+            '        pla\n        and #4               ; I -> $20: CLI ($58) or SEI ($78)\n        asl a\n        asl a\n'
+            '        asl a\n        ora #$58\n        sta ci\n        sta ci2\n')
+    DFS = r(DFS, '        lda #$80\n        sta rdp+2\n', '        asl rdp+2            ; $C0 -> $80\n')
+    return DFS
+
+def nmi318_space(DFS, RSS, R2S):
+    """Room for nmi318 in the $DF00 page: PBDF goes to the resident right before doload (falls
+    into it, PBUSY is gone), SX/SY to RES2; RES: LSR pending, no JMP APPLY when APPLY is RTS."""
+    def r(t, a, b):
+        assert t.count(a) == 1, a; return t.replace(a, b)
+    pb = ('PBDF:   stx PX\n        tsx\n        cpx busyS\n        ldx PX\n        bcs pbre             ; stack back at/above the load: it was dropped\n'
+          '        lda #0               ; N=0, C=0: still loading\n        clc\n        rts\n'
+          'pbre:   lda #0\n        sta busy\n        jmp doload\n')
+    DFS = r(DFS, pb, '')
+    DFS = r(DFS, 'SX:     .byte 0\nSY:     .byte 0\n', '')
+    R2S = r(R2S, 'PBUSY:  jmp PBDF\n', 'SX:     .byte 0\nSY:     .byte 0\n')
+    RSS = r(RSS, '        bne PBUSY\n', '        bne PBDF\n')
+    RSS = r(RSS, 'doload: stx SX               ; X/Y kept in $DF00, not on the stack\n        sty SY\n        lda #0\n        sta pending\n',
+            'PBDF:   stx PX               ; POLL during a load (lowstack)\n        tsx\n        cpx busyS\n        ldx PX\n'
+            '        lda #0               ; N=0, C=0: still loading\n        bcs pbre             ; stack back at/above the load: it was dropped\n'
+            '        clc\n        rts\npbre:   sta busy             ; -> load it again\n'
+            'doload: stx SX               ; X/Y kept in RES2, not on the stack\n        sty SY\n        lsr pending          ; 1 -> 0\n')
+    ja = "        jmp APPLY            ; neutralise busy-waits for a drive that isn't there\nsdone:  rts\nAPPLY:\n        rts\n"
+    if ja in RSS: RSS = RSS.replace(ja, 'sdone:\nAPPLY:\n        rts\n')
+    return DFS, RSS, R2S
+
+def vectors_are_code(img, ro):
+    """Censor Designs' Bitfire keeps code on the KERNAL vectors ($0314-$0333): something in
+    the resident branches or jumps there. Then $0318 must never be changed (a load in the IRQ
+    while the depacker runs would hit it), and such demos use no NMI."""
+    for q in range(0x200, 0x3fe):
+        b = img[ro + q]
+        if b in (0x10, 0x30, 0x50, 0x70, 0x90, 0xb0, 0xd0, 0xf0):
+            t = q + 2 + (img[ro + q + 1] ^ 0x80) - 0x80
+        elif b in (0x20, 0x4c) and q < 0x3fd:
+            t = img[ro + q + 1] | img[ro + q + 2] << 8
+        else: continue
+        if 0x314 <= t < 0x334: return True
+    return False
+
 V318 = '        lda #V318\n        sta $0318\n        lda #V319\n        sta $0319\n'
 # load gate: the part start (JSR/JMP target from the demo's timeline, usually in an IRQ) is let
 # through only when the loader has passed file `need` (cur > need) and the depacker has written
@@ -363,21 +461,36 @@ def build(out_fn, a, files_by_side, name, logic=None):
     ok = None
     NB = RES2_SRC[RES2_SRC.index('NMIT:'):RES2_SRC.index('PEND:')]
     PB = RES2_SRC[RES2_SRC.index('PEND:'):RES2_SRC.index('res2end:')]
-    for k, ndf in [(k, d) for k in range(0, nsites + 1) for d in ((0, 2, 1) if (logic or {}).get('replay') else (0, 1, 2))]:
+    # Censor Designs' build (decomp LDA #$92): loads in the IRQ while the main depacks, and the
+    # depacker's code covers $0318 - so the NMI vector must stay untouched (their demos use no NMI)
+    no318 = img[a['res_off'] + prof['decomp'] + 1] == 0x92 and vectors_are_code(img, a['res_off'])
+    if logic is not None: logic['no318'] = no318
+    # Censor build: first with NMIT for NMIs in the ROM window (nmi318), then without (old way)
+    tries = [(n, k, d) for n in ((True, False) if no318 else (False,)) for k in range(0, nsites + 1)
+             for d in ((0, 2, 1) if (logic or {}).get('replay') else (0, 1, 2))]
+    for nmi_ok, k, ndf in tries:
         DFS, RSS, R2S = sources(prof, logic, k)
+        if no318:                # resident code sits on $0314-$0333: leave the NMI vector alone
+            RSS = RSS.replace(NMIV, ''); DFS = DFS.replace(V318, ''); R2S = R2S.replace(NB, '')
         if ndf:                  # no room in RES2: NMIT or PEND goes to the $DF00 page
             BLK = NB if ndf == 1 else PB
             if "cend:" not in DFS or BLK not in R2S: continue
             R2S = R2S.replace(BLK, '')
             if ndf == 2: DFS = DFS.replace('        jmp PEND\n', BLK, 1)   # falls into it: no JMP
             else: DFS = DFS.replace('cend:', BLK + 'cend:', 1)
+        if no318:                # and the demo keeps code low in the stack page: use no
+            DFS, RSS, R2S = lowstack(DFS, RSS, R2S)   # more stack than the original loader
+            if nmi_ok:           # NMI in the ROM window -> NMIT at $DF00 + ($0318)
+                DFS = nmi318(DFS, NB, img[a['res_off'] + 0x318])
+                DFS, RSS, R2S = nmi318_space(DFS, RSS, R2S)
         zv = prof['hdr']
         syms = {'TAB': TAB, 'SRC0': prof['src'], 'SRC1': prof['src'] + 1,
                 'RESORG': prof['free'][0], 'RES2ORG': prof['free2'][0]}
         allsyms = dict(syms)
         allsyms['V318'] = img[a['res_off'] + 0x318]; allsyms['V319'] = img[a['res_off'] + 0x319]
-        for kk in ('NMIT', 'FETCH', 'APPLY', 'APPLY2', 'SEND', 'POLL', 'PEND', 'side', 'cur', 'pending', 'nmif', 'doload'):
+        for kk in ('NMIT', 'FETCH', 'APPLY', 'APPLY2', 'SEND', 'POLL', 'PEND', 'side', 'cur', 'pending', 'nmif', 'doload', 'PBDF', 'PX', 'busy', 'busyS', 'SX', 'SY'):
             allsyms[kk] = 0xdfff
+        allsyms['PBUSY'] = prof['free2'][0]   # (branch target near POLL)
         for _ in range(3):
             df, dsyms = assemble(DFS, allsyms); allsyms.update(dsyms)
             rs, rsy = assemble(RSS, allsyms); allsyms.update(rsy)
@@ -388,8 +501,11 @@ def build(out_fn, a, files_by_side, name, logic=None):
             for _ in range(3):
                 _o2, y2 = assemble(d2, s2); s2.update(y2)
             fit2 = y2['cend'] <= 0xdff6
+        if os.environ.get('FITDBG'): print('FIT', k, ndf, hex(dsyms['cend']), hex(rsy['resend']), hex(prof['free'][1]), hex(r2y['res2end']), hex(prof['free2'][1]))
+        if nmi_ok and dsyms['nmib'] + 2 > dsyms['NMIT']: continue   # RD's start runs into NMIT
         if fit2 and dsyms['cend'] <= 0xdff6 and rsy['resend'] <= prof['free'][1] and r2y['res2end'] <= prof['free2'][1]:
             ok = k; break
+    if logic is not None: logic['nmi318'] = bool(no318 and nmi_ok and ok is not None)
     if ok is None:
         raise ValueError('код загрузчика не помещается (ожиданий дисковода для патча: %d)' % nsites)
     g = (logic or {}).get('gate')
@@ -532,7 +648,7 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
         if mm.ram[0x120:0x126] != H1 or mm.ram[0x128:0x12e] != H2: return
         if not (0xdf00 <= cp.pc < 0xe000 or 0x200 <= cp.pc < 0x400): return
         if nm[0] <= cp.pc < nm[0] + 11: return   # NMIs don't come back-to-back in reality
-        if random.random() < prob:
+        if (not (logic or {}).get('no318') or (logic or {}).get('nmi318')) and random.random() < prob:
             if mm.p01 == 0x37: stats['nmi_win'] += 1
             cp.irq(0xfffa)
         elif cp.i == 0 and random.random() < prob:
@@ -584,6 +700,8 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
             # 2) packed: reload with load_comp and compare to original depacker
             rg = depack_range(res_orig, la, data, prof)
             if rg is None or (rg[0] <= 0xdfff and rg[1] >= 0xd000): continue
+            if rg[1] - rg[0] + 1 < len(data): continue   # not a packed file (raw data the demo never depacks)
+            if 0xd0 <= data[1] <= 0xdf: continue          # depacks under I/O (the demo does that with $01=$34)
             m.ram[:] = before; prep()
             call(prof['send'], i)             # re-select file i, then load_comp of "next" = i
             prep()
@@ -592,7 +710,8 @@ def verify(rom, a, boot, files_by_side, log=print, seed=1, prob=0.002, logic=Non
             cp = x.cpu; cp.s = 0xf0; cp.push(0xff); cp.push(0xf7); cp.pc = prof['decomp']; cp.i = 1
             x.run(stop=lambda mm: mm.cpu.pc == 0xfff8, maxsteps=60_000_000)
             active[0] = True
-            call(prof['comp'])
+            try: call(prof['comp'])
+            except RuntimeError as ex: return False, 'файл %d стороны $%02X (распаковка): %s' % (i, sid, ex)
             active[0] = False
             d = cmp(x.ram)
             if d: return False, 'файл %d стороны $%02X (распаковка): %d байт отличается' % (i, sid, len(d))

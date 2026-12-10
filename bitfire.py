@@ -253,7 +253,7 @@ def find_profile(mem):
     p['poll'] = mem[raw+6] | mem[raw+7] << 8; p['raw_loop'] = raw + 5
     p['done_flag'] = 'N' if mem[raw+8] == 0x10 else 'C'
     p['comp'] = one(find([0xa9, 0xef, 0x20, p['send'] & 255, p['send'] >> 8, 0xa9, None, 0xa2, 0x08], mem, L, H), 'load_next_comp')
-    p['decomp'] = one(find([0xa9, 0x96, 0xa2, 0x60, 0xd0], mem, L, H), 'decomp')
+    p['decomp'] = one(find([0xa9, None, 0xa2, 0x60, 0xd0], mem, L, H), 'decomp')   # $96; $92 in Censor Designs' build
     q = p['poll']
     if mem[q:q+3] != bytes([0xad, 0x00, 0xdd]): raise ValueError('опрос дисковода не похож на Bitfire')
     ld = find([0xa2, None, 0x20, None, None], mem, q + 5, q + 14)
@@ -316,6 +316,16 @@ def analyse_bitfire(r):
     for x in (cl, out['p_detect'], out['p_end'], epc):
         if (x >> 8) not in pages: raise ValueError('код бутера вне образа', out)
     if len(pages) > 32: raise ValueError('образ бутера (%d страниц) больше 8 КБ' % len(pages), out)
+    # Censor Designs' build: the installer is a subroutine (JSR $1000 from the booter) and ends
+    # with RTS after restoring its saved S - start the cartridge at the caller's JSR instead
+    ret = (smem[0x100 + ((ssp + 1) & 255)] | smem[0x100 + ((ssp + 2) & 255)] << 8) + 1
+    if smem[ret - 3] == 0x20 and smem[ret - 2] | smem[ret - 1] << 8 == epc and ((ret - 3) >> 8) in pages:
+        e = ret - 3                                   # include immediate loads / SEI right before it
+        for _ in range(4):
+            if smem[e - 1] == 0x78: e -= 1
+            elif smem[e - 2] in (0xa2, 0xa0, 0xa9): e -= 2
+            else: break
+        epc = e
     out.update(entry=epc, pages=pages, snap=smem)
     return out
 

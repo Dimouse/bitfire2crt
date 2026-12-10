@@ -11,8 +11,10 @@ if which in ('nrp','nrpdm'):
     logic=BF.find_disk_logic(fbs,bytes(r.boot_ram[0x200:0x400]),a['prof']); print(logic,flush=True)
     name='Performers - Next Round%s'%(' (DigiMAX)' if which=='nrpdm' else ''); boot=P+'round1.d64'
     NF=int(os.environ.get('NRP_FRAMES','640'))
-    if NF: logic['replay']={'trace':'/home/claude/work/nr_trace.pkl','frames':NF}
-    import replay as RP; logic['gate']=dict(RP.NRP['gate']); logic['load_gates']=[dict(x) for x in RP.NRP.get('load_gates',[])]
+    import replay as RP; logic['gate']=dict(RP.NRP['gate']); logic['load_gates']=[dict(x) for x in RP.NRP.get('load_gates',[])]; logic['wait_gates']=[dict(x) for x in RP.NRP.get('wait_gates',[])]
+    REC=os.environ.get('NRP_REC')   # recording of the turn-disk part (vrecord.py): fast loader + replay v2
+    if REC: logic['replay']={'frames':pickle.load(open(REC,'rb'))[:RP.NRP['loop'][1]],'loop':RP.NRP['loop']}; logic['reloads']=dict(RP.NRP.get('reloads',{}))
+    elif NF: logic['replay']={'trace':'/home/claude/work/nr_trace.pkl','frames':NF}
 elif which=='1337':
     boot='/home/claude/in/demo/fairlight-1337-58679b69-a.d64'
     r=BF.emulate_boot(boot); a=BF.analyse_bitfire(r)
@@ -31,6 +33,8 @@ elif which=='nl':
     logic=BF.find_disk_logic(fbs,bytes(r.boot_ram[0x200:0x400]),a['prof']); print(logic,flush=True)
     name='Performers - Next Level'
 fn=out+name+' [EasyFlash].crt'
-rom,used=conv.build(fn,a,fbs,name.upper()[:31],logic)
+import fastload
+B=fastload if os.environ.get('NRP_REC') and which in ('nrp','nrpdm') else conv
+rom,used=B.build(fn,a,fbs,name.upper()[:31],logic)
 print('built',fn,logic.get('replay_info'),flush=True)
-t=time.time(); print(conv.verify(rom,a,BF.emulate_boot(boot),fbs,logic=logic), round(time.time()-t), flush=True)
+t=time.time(); print(B.verify(rom,a,BF.emulate_boot(boot),fbs,logic=logic), round(time.time()-t), flush=True)

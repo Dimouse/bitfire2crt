@@ -20,6 +20,21 @@ NRP = dict(
     groups=0xfd00,                       # 8 unrolled "LDA $DD00/LSR/LSR/ORA $DD00/PHA"
     after_groups=0xfd50, nodata=0xf767, end=0xfdd7, header_tail=0xf745,
     extra_sites=[0x2dfd],                # setup (copied $2DB2 -> $76B2): BMI <drive missing> -> never taken
+    # The C64 timeline of the part (frame counter = operand of LDA # at $CDEE, INC'ed by its IRQ;
+    # scroller set-up at $C5/$C6, colour fade) must meet the drive stream as on disk: there the
+    # init waits for the drive, and the first receive comes at counter $AF (147 frames after
+    # $2FDF). Without the drive the waits are gone (counter $3E: 113 frames early -> mirrored
+    # scroller, broken logo). JSR $76B2 at $2FD7 -> JSR WAIT: $76B2, then wait for counter $1C.
+    align=dict(site=0x2fd7, orig=0x76b2, counter=0xcdee, target=0x1c, next=0xa9,
+               # replay v2: WAIT ends right after the IRQ at line 261 that counts the frames; the
+               # runtime copy to $DF00 (~48 lines under SEI) is done then, only on lines
+               # [256, 280): the part's next IRQ is at line 46 (screen on). In the first receive
+               # (v2) it held the frame's values (another ~40 lines under SEI) until line 54 ->
+               # that IRQ came 8 lines late -> one garbage frame before the PERFORMERS brick.
+               copy_lines=(256, 280)),
+    # replay v2: frames [0, loop[1]) of the recording, then [loop[0], loop[1]) again and again:
+    # 7 blocks of 512 frames, frame 776 == frame 4360 (object off screen)
+    loop=(776, 4360),
     handler_src=0x71f3, groups_src=0x7300,   # where these are at side-change time (copied later)
     gate=dict(side=1, file=20, pattern=bytes.fromhex('200088688501'),   # JSR $8800 in the IRQ (packed literal)
               flag=0x9f39, target=0x8800, ptr=0x0101,    # $9F39 bit 7 clears when file 25 is depacked
@@ -33,6 +48,18 @@ NRP = dict(
     # Jackpot". The start waits until file 100 is loaded and depacked.
     load_gates=[dict(side=1, file=84, pattern=bytes.fromhex('984820004068'), off=2,
                      target=0x4000, need_file=100)],
+    # side 2, fast loader only: the main script (file 13, $B71C) loads file 20 ($C000-$CFFF,
+    # JSR $B6FF) right after the sample chunks. On disk the first sample has ended by then (the
+    # NMI sets the job flag $B400 = 1, the IRQ runs job $B688: NMI player at $0010, $B400 = 0)
+    # - 19 frames earlier; the faster cartridge got there ~50 frames before the end and
+    # overwrote the sequencer's data -> the job came 1350 frames late, the "balls" part never
+    # started. The one packed literal JSR $B6FF (all 13 calls of the script refer to it) ->
+    # wait gate: file 20 waits while $B400 has bit 6 set ($4C = JMP opcode, as loaded).
+    wait_gates=[dict(side=1, file=13, pattern=bytes.fromhex('9903e820ffb604fb'), off=3,
+                     target=0xb6ff, cur=20, addr=0xb400, wait='bvs')],
+    # side 3 (round3) loads file 6 again after file 20 (send $06, then send $15 = file 21); the
+    # fast loader's stream follows the load order, so file 6 is in it twice
+    reloads={2: [(20, 6)]},
     trace_pcs=dict(frame=0xf6e9, nodata=0xf767, header=0xf745,
                    push=(0xfd08, 0xfd11, 0xfd1a, 0xfd23, 0xfd2c, 0xfd35, 0xfd3e, 0xfd47)),
 )
@@ -268,3 +295,273 @@ def build_parts(cfg, syms, rt_bank, rt_off, str_bank, str_off, sites):
     if 0x100 + len(inst) > 0x1b0: raise ValueError('replay: installer too long')
     return {'inst': inst, 'handler': hb, 'groups': bytes(g), 'rt': rt, 'rtorg': rtorg, 'rtlen': len(rtcode),
             'handler_src': cfg['handler_src'], 'groups_src': cfg['groups_src']}
+
+
+# ---------------------------------------------------------------------------------------------
+# Replay v2 (fastload): long recording, played in a loop until SPACE; values packed two per byte.
+#
+# The drive program of this part runs its own animation, synchronous with the C64 part's
+# 512-frame blocks (13 objects -> the C64 cycle is 6656 frames, the drive stream repeats after
+# 13312 frames = ~2.2 MB). The cartridge keeps frames [0, LOOP_END) and loops [LOOP_START,
+# LOOP_END) - a multiple of 512 frames, cut where frame LOOP_START == frame LOOP_END (the object
+# is off screen). The C64 keeps cycling its objects -> new object/colour combinations.
+#
+# Stream v2 (per frame):  0, header, packed values | 1 (no data) | $80..$FF: skip to next bank
+#   values have the low nibble $F (two 2-bit reads ORed): byte = hi nibbles of two values;
+#   odd count: the first byte holds only the first value (in its low nibble).
+#   A frame never crosses a ROM bank; the loop section starts at a bank start.
+# Stream pointer: zero page P/P+1 (the loader's header bytes; this part does not use them).
+
+RT2_SRC = r"""
+* = RTORG
+OPEN:   php
+        pla
+        sta cl+1             ; caller's flags (I) for CLOSE
+        sei
+        lda $01
+        sta c1+1
+        lda #$37
+        sta $01
+        lda #$07
+        sta $de02
+        rts
+CLOSE:  lda #$04
+        sta $de02
+c1:     lda #$35
+        sta $01
+cl:     lda #0
+        pha
+        plp
+        rts
+; one stream byte -> A (N/Z from it); Y kept, X clobbered
+GET1:   jsr OPEN
+        lda P+1
+        cmp #$c0
+        bne g0
+        jsr WRAP
+g0:     ldx #0
+        lda (P,x)
+        pha
+        inc P
+        bne g1
+        inc P+1
+g1:     jsr CLOSE
+        pla
+        rts
+; frame type (first call of the receive handler): 0 data, 1 no data; negative = next bank
+TYPE:   jsr GET1
+        bpl ty
+        lda #$c0
+        sta P+1
+        lda #0
+        sta P
+        beq TYPE
+ty:     rts
+; next ROM bank; after the loop section: back to its start
+WRAP:
+bnk:    lda #STRB
+        clc
+        adc #1
+        cmp #ENDB
+        bne w1
+        lda #LB
+w1:     sta bnk+1
+        sta $de00
+        lda #$80
+        sta P+1
+        rts
+; values: X = values in the first chunk (1..8), Y = loops (entered from the receive groups)
+R:      jsr OPEN
+        dey
+        tya
+        asl
+        asl
+        asl
+        stx rx+1
+        clc
+rx:     adc #0               ; A = number of values
+        lsr
+        tax                  ; X = bytes (pairs)
+        ldy #0
+        bcc pl
+        inx                  ; odd: the first byte has one value (low nibble)
+        bcs half
+pl:     lda (P),y
+        ora #$0f
+        pha
+half:   lda (P),y
+        asl
+        asl
+        asl
+        asl
+        ora #$0f
+        pha
+        iny
+        dex
+        bne pl
+        tya
+        clc
+        adc P
+        sta P
+        bcc r2
+        inc P+1
+r2:     jsr CLOSE
+        ldx #$3c             ; as after the original groups
+        ldy #0
+        jmp AFTER
+; end: copier (ROM) -> $0100; it puts the loader back into $DF00 and runs the end routine
+ENDT:   jsr OPEN
+        ldy c1+1             ; demo's $01 for the copier
+        lda #CBANK
+        sta $de00
+        ldx #CLEN
+e1:     lda CROM-1,x
+        sta !$00ff,x
+        dex
+        bne e1
+        jmp $0100
+"""
+
+# at the end of the $DF00 page (RT2 goes to $DF00 while this runs): called once by WAIT (end of
+# the part's set-up, main thread, I=0; no loads and no NMIs any more), on raster lines
+# [256, LINE1) only (WAIT ends right after the IRQ at line 261)
+STUB2_SRC = r"""
+* = STORG
+g:      bit $d011            ; raster line >= 256
+        bpl g
+        lda $d012
+        cmp #<LINE1
+        bcs g
+        sei
+        lda $01
+        pha
+        lda #$37
+        sta $01
+        lda #$07
+        sta $de02
+        lda #RTBANK          ; = bank of the stream start
+        sta $de00
+        ldx #RTLEN
+c:      lda RTROM-1,x
+        sta RTORG-1,x
+        dex
+        bne c
+        lda #<STRA
+        sta P
+        lda #>STRA
+        sta P+1
+        lda #$04
+        sta $de02
+        pla
+        sta $01
+        cli
+        rts
+"""
+
+HANDLER2_SRC = r"""
+* = HORG
+; $F702: "BIT $D012" as in the part's file; the part makes it "STA $D012" itself later ($0444:
+; LDA #$8D / STA $F702). (v2 had STA from the start: in the first frames the IRQ at line 46
+; came at line 44.)
+        jsr TYPE             ; (the runtime is in $DF00 since WAIT)
+        bne nd
+        lda #$40
+        sta $f5ef
+        nop
+        nop
+        nop
+        lda #$2c
+        bit $d012
+        lda #$34
+        sta $dd02
+        lda $065b,y
+        sta $fda6
+        lda $dc00            ; SPACE (row 7, bit 4) = "turn the disk"
+        pha
+        lda #$7f
+        sta $dc00
+        lda $dc01
+        tax
+        pla
+        sta $dc00
+        txa
+        and #$10
+        bne nosp
+arm:    lda #0               ; only after it was released once
+        beq hd
+        bne he
+nosp:   sta arm+1
+hd:     jsr GET1
+        jmp HTAIL
+nd:     cmp #1
+        bne he
+        jmp NODATA
+he:     jmp ENDT
+"""
+
+# receive groups ($FD00 + 9k, entered with the original jump tables) + the timeline wait
+GROUPS2_SRC = r"""
+* = GORG
+        ldx #8
+RJ:     jmp R
+        .byte 0,0,0,0
+        ldx #7
+        bne RJ
+        .byte 0,0,0,0,0
+        ldx #6
+        bne RJ
+        .byte 0,0,0,0,0
+        ldx #5
+        bne RJ
+        .byte 0,0,0,0,0
+        ldx #4
+        bne RJ
+        .byte 0,0,0,0,0
+        ldx #3
+        bne RJ
+        .byte 0,0,0,0,0
+        ldx #2
+        bne RJ
+        .byte 0,0,0,0,0
+        ldx #1
+        bne RJ
+WAIT:   jsr ORIG             ; JSR $76B2 at $2FD7 -> JSR WAIT: then wait for the part's frame
+w1:     lda COUNTER          ; counter to reach the value it has on disk at this point
+        cmp #TARGET
+        bmi w1
+        jmp STORG            ; replay runtime -> $DF00 (13 bytes: up to $FD4F, the old BNE operand)
+"""
+
+
+def encode_frame(f):
+    """('n',) -> no data; ('d', f5ef, header, values, ...) -> 0, header, packed values."""
+    if f[0] == 'n': return b'\x01'
+    v = f[3]
+    if any(x & 15 != 15 for x in v): raise ValueError('replay: value with low nibble != $F')
+    out = bytearray([0, f[2]])
+    i = 0
+    if len(v) % 2: out.append(v[0] >> 4); i = 1
+    while i < len(v):
+        out.append((v[i] & 0xf0) | (v[i + 1] >> 4)); i += 2
+    return bytes(out)
+
+
+def layout_stream(frames, loop_start, loop_end, pos):
+    """ROM bytes from absolute offset pos (bank-relative layout matters): pre-loop frames, then
+    the loop section from the next bank start. Returns (bytes, LB, ENDB)."""
+    out = bytearray()
+    def put(fb):
+        p = pos + len(out)
+        room = 16384 - p % 16384
+        if len(fb) > room:
+            out.extend(b'\xff' * room)          # (only the first $FF is read)
+        out.extend(fb)
+    for f in frames[:loop_start]: put(encode_frame(f))
+    p = pos + len(out)
+    if p % 16384: out.extend(b'\xff' * (16384 - p % 16384))
+    lb = (pos + len(out)) // 16384
+    for f in frames[loop_start:loop_end]: put(encode_frame(f))
+    p = pos + len(out)
+    if p % 16384: out.extend(b'\xff' * (16384 - p % 16384))
+    endb = (pos + len(out)) // 16384
+    return bytes(out), lb, endb
